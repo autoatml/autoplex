@@ -1,13 +1,26 @@
 """Flows for running RSS."""
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
 
+from ase.io import read, write
 from jobflow import Flow, Maker, Response, job
+from pymatgen.io.ase import AseAtomsAdaptor
 
 from autoplex.data.common.jobs import (
     sample_data,
 )
-from autoplex.data.rss.jobs import CustomRandomizedStructure, RandomizedStructure
+from autoplex.data.common.utils import (
+    flatten,
+    handle_rss_trajectory,
+)
+from autoplex.data.rss.jobs import (
+    CustomRandomizedStructure,
+    RandomizedStructure,
+    do_rss_multi_node,
+)
+from autoplex.settings import RssConfig
 
 __all__ = ["BuildMultiRandomizedStructure"]
 
@@ -152,3 +165,180 @@ class BuildMultiRandomizedStructure(Maker):
         return Response(
             replace=Flow(job_list, output=final_structures),
         )
+
+
+@dataclass
+class RssStructureMaker(Maker):
+    """
+    Generate random structures with RSS and optionally relax them with an MLIP.
+
+    No sampling, no DFT labelling and no MLIP fitting are performed.
+
+    Parameters
+    ----------
+    name: str
+        Name of the flow.
+    rss_config: RssConfig
+        Sampling settings are ignored.
+    relax_structures: bool
+        If True, relax the generated structures with the MLIP at ``mlip_path``.
+    mlip_path: str | Path | None
+        Path to the MLIP used for the relaxation. Required if ``relax_structures``.
+    include_relax_path: bool
+        If True, return all frames of the relaxation trajectories.
+        If False, return only the final relaxed structures.
+    extxyz_file: str
+        Name of the extxyz file all returned structures are written to.
+    jobprefix: str
+        Prefix that precedes the jobname.
+
+    """
+
+    name: str = "generate_rss_structures"
+    rss_config: RssConfig = field(default_factory=RssConfig)
+    relax_structures: bool = False
+    mlip_path: str | Path | None = None
+    include_relax_path: bool = True
+    extxyz_file: str = "rss_structures.extxyz"
+    jobprefix: str = ""
+
+    def __post_init__(self):
+        self.name = f"{self.jobprefix}{self.name}"
+
+    @job
+    def make(self, **kwargs):
+        """
+        Generate (and optionally relax) structures.
+
+        Parameters
+        ----------
+        kwargs: dict
+            Overrides for fields of ``rss_config``.
+
+        Returns
+        -------
+        dict
+            Output of :func:`collect_rss_structures`.
+        """
+        config = self.rss_config.model_copy(deep=True)
+        if kwargs:
+            config.update_parameters(kwargs)
+        p = config.model_dump(by_alias=True, exclude_none=True)
+        # prefix = p.get("jobprefix", "")
+
+        if self.relax_structures and self.mlip_path is None:
+            raise ValueError("'mlip_path' must be set when 'relax_structures' is True.")
+        if self.relax_structures and p["mlip_type"] == "NEQUIP":
+            raise ValueError(
+                "NequIP relaxation needs isolated-atom energies and is not supported here."
+            )
+
+        generate = BuildMultiRandomizedStructure(
+            tag=p["tag"],
+            generated_struct_numbers=p["generated_struct_numbers"],
+            builder=p.get("builder", "buildcell"),
+            custom_builder_cmd=p.get("custom_builder_cmd"),
+            custom_builder_args=p.get("custom_builder_args"),
+            pass_index_to_builder=p.get("pass_index_to_builder", False),
+            cell_seed_paths=p.get("cell_seed_paths"),
+            buildcell_options=p.get("buildcell_options"),
+            fragment_file=p.get("fragment_file"),
+            fragment_numbers=p.get("fragment_numbers"),
+            initial_selection_enabled=False,  # no sampling: output is extxyz paths
+            num_processes=p.get("num_processes_buildcell", 1),
+            jobprefix=self.jobprefix,
+        ).make()
+        jobs = [generate]
+
+        traj_paths = None
+        if self.relax_structures:
+            relax = do_rss_multi_node(
+                mlip_type=p["mlip_type"],
+                mlip_path=self.mlip_path,
+                iteration_index="0th",
+                structure_paths=generate.output,
+                scalar_pressure_method=p["scalar_pressure_method"],
+                scalar_exp_pressure=p["scalar_exp_pressure"],
+                scalar_pressure_exponential_width=p[
+                    "scalar_pressure_exponential_width"
+                ],
+                scalar_pressure_low=p["scalar_pressure_low"],
+                scalar_pressure_high=p["scalar_pressure_high"],
+                max_steps=p["max_steps"],
+                force_tol=p["force_tol"],
+                stress_tol=p["stress_tol"],
+                hookean_repul=p["hookean_repul"],
+                hookean_paras=p.get("hookean_paras"),
+                keep_symmetry=p["keep_symmetry"],
+                num_processes_rss=p["num_processes_rss"],
+                device=p["device_for_rss"],
+                num_groups=p["num_groups"],
+                config_type=p["config_types"][-1],
+                jobprefix=self.jobprefix,
+            )
+            jobs.append(relax)
+            traj_paths = relax.output
+
+        collect = collect_rss_structures(
+            structure_paths=generate.output,
+            traj_paths=traj_paths,
+            include_relax_path=self.include_relax_path,
+            extxyz_file=self.extxyz_file,
+        )
+        collect.name = f"{self.jobprefix}{collect.name}"
+        jobs.append(collect)
+
+        return Response(replace=Flow(jobs, output=collect.output))
+
+
+@job
+def collect_rss_structures(
+    structure_paths: list[str],
+    traj_paths: list | None = None,
+    include_relax_path: bool = True,
+    extxyz_file: str = "rss_structures.extxyz",
+) -> dict:
+    """
+    Collect RSS structures, add isolated atoms and dimers, and write them to extxyz.
+
+    Parameters
+    ----------
+    structure_paths: list[str]
+        extxyz files with the generated (buildcell) structures.
+    traj_paths: list | None
+        Output of ``do_rss_multi_node`` (trajectory paths, ``None`` for unconverged
+        relaxations). If None, the generated structures are returned.
+    include_relax_path: bool
+        If True, return all trajectory frames, otherwise only the last frame of each.
+    extxyz_file: str
+        Name of the written extxyz file (in the job directory).
+
+    Returns
+    -------
+    dict
+        ``structures`` as list[Structure] and
+        ``extxyz_file`` (absolute path of the written file).
+    """
+    generated = flatten(
+        [read(path, index=":", format="extxyz") for path in structure_paths],
+        recursive=True,
+    )
+
+    if traj_paths is None:
+        structures = generated
+        for atoms in structures:
+            atoms.info.setdefault("config_type", "rss")
+    else:
+        # raises ValueError if no relaxation converged
+        trajectories, _ = handle_rss_trajectory(traj_paths, remove_traj_files=False)
+        if include_relax_path:
+            structures = flatten(trajectories, recursive=True)
+        else:
+            structures = [trajectory[-1] for trajectory in trajectories]
+    write(extxyz_file, structures, format="extxyz")
+
+    adaptor = AseAtomsAdaptor()
+    return {
+        "structures": [adaptor.get_structure(atoms) for atoms in structures],
+        "extxyz_file": os.path.abspath(extxyz_file),
+    }

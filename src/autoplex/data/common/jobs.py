@@ -10,7 +10,7 @@ import sys
 import traceback
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -51,8 +51,8 @@ try:
 except ImportError:
     from ase.stress import voigt_6_to_full_3x3_stress
 
-if TYPE_CHECKING:
-    from ase import Atoms
+# if TYPE_CHECKING:
+from ase import Atoms
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
@@ -907,3 +907,84 @@ def preprocess_data(
         write("train.extxyz", atom_with_sigma, format="extxyz")
 
     return Path.cwd()
+
+
+def generate_isolated_atoms(
+    species: list[str], box: list[float] | None = None
+) -> list[Atoms]:
+    """
+    Generate one isolated atom per species.
+
+    Parameters
+    ----------
+    species: list[str]
+        Element symbols, e.g. ["Si", "O"].
+    box: list[float] | None
+        Box lengths in Angstrom. Default is [20, 20, 20].
+
+    Returns
+    -------
+    list[Atoms]
+        One atom at the origin of a periodic box per species,
+        with ``config_type`` "IsolatedAtom".
+    """
+    box = box or [20.0, 20.0, 20.0]
+    isolated = []
+    for sym in species:
+        atoms = Atoms(sym, positions=[[0.0, 0.0, 0.0]], cell=box, pbc=True)
+        atoms.info["config_type"] = "IsolatedAtom"
+        isolated.append(atoms)
+    return [AseAtomsAdaptor.get_structure(atoms) for atoms in isolated]
+
+
+def generate_dimers(
+    species: list[str],
+    dimer_range: list[float],
+    dimer_num: int = 21,
+    box: list[float] | None = None,
+) -> list[Atoms]:
+    """
+    Generate dimers for every species pair.
+
+    Parameters
+    ----------
+    species: list[str]
+        Element symbols, e.g. ["Si", "O"]. Same-element pairs are included.
+    dimer_range: list[float]
+        [min, max] dimer distance in Angstrom.
+    dimer_num: int
+        Number of equally spaced distances per species pair.
+    box: list[float] | None
+        Box lengths in Angstrom. Default is [20, 20, 20].
+
+    Returns
+    -------
+    list[Atoms]
+        ``dimer_num`` dimers per species pair along x, with ``config_type`` "dimer".
+    """
+    if dimer_range is None or len(dimer_range) != 2:
+        raise ValueError("'dimer_range' must be [min_distance, max_distance].")
+    if dimer_num < 1:
+        raise ValueError("'dimer_num' must be at least 1.")
+
+    box = box or [20.0, 20.0, 20.0]
+    if dimer_range[1] >= box[0] or dimer_range[0] >= box[0]:
+        raise ValueError("dimer_max equal or greater than the box size")
+    dimers = []
+    for sym_a, sym_b in ElementCollection([]).find_element_pairs(species):
+        distances = np.linspace(dimer_range[0], dimer_range[1], dimer_num)
+        for i in range(dimer_num):
+            distance = distances[i]
+            # distance = dimer_range[0] + (dimer_range[1] - dimer_range[0]) * i / (
+            #    dimer_num - 1 + 1e-12
+            # )
+            atoms = Atoms(
+                [sym_a, sym_b],
+                positions=[[0.0, 0.0, 0.0], [distance, 0.0, 0.0]],
+                cell=box,
+                pbc=True,
+            )
+            atoms.info["config_type"] = "dimer"
+            dimers.append(atoms)
+    # return dimers
+    return [AseAtomsAdaptor.get_structure(atoms) for atoms in dimers]
