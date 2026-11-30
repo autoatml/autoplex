@@ -116,7 +116,7 @@ pacemaker = [
      "scikit-learn==1.7.2; python_version < '3.11'",
      "python-ace==0.4.0; python_version >='3.11'",
      "numpy<2.4;python_version >= '3.11'", # numpy>=2.4 breaks tensorpotential
-     "tensorpotential==0.6.2.1; python_version >='3.11'",
+     "tensorpotential==0.6.2.2; python_version >='3.11'",
 ]
 
 [tool.setuptools_scm]
