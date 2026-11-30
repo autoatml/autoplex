@@ -63,7 +63,7 @@ docs = [
 
 workflow-managers = [
     "FireWorks==2.1.4",
-    "jobflow-remote==1.0.1"
+    "jobflow-remote==1.0.2"
 ]
 strict-base = [
      "atomate2[strict]==0.0.21; python_version < '3.11'",
