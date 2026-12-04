@@ -2,7 +2,7 @@
 
 import copy
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -21,6 +21,10 @@ from autoplex.fitting.common.utils import extract_gap_label
 
 logger = logging.getLogger(__name__)
 
+# Structure property that marks a cell as an MD cell already (e.g. a frame of an
+# earlier MD, so a supercell): ScaledMDMaker only scales it, without a new supercell
+IS_MD_CELL = "is_md_cell"
+
 # calculator_kwargs key of the model file of locally trained potentials;
 # foundation models (e.g. MLFF.MACE_MPA_0) are downloaded and need no file
 _MODEL_FILE_KEYS = {
@@ -28,6 +32,13 @@ _MODEL_FILE_KEYS = {
     "MLFF.MACE": "model",
     "MLFF.Nequip": "model_path",
     "MLFF.NEP": "model_filename",
+}
+
+# atomate2 builds the calculator of a fitted MLIP with autoplex's loader, which also
+# serves the RSS relaxations: MD supports every MLIP type that RSS relaxes with
+_FITTED_MLIP_LOADER = {
+    "@module": "autoplex.data.rss.utils",
+    "@callable": "load_mlip_calculator",
 }
 
 
@@ -43,7 +54,9 @@ class ScaledMDMaker(Maker):
     Other engines are not implemented yet.
 
     Before the MD, every input structure can be turned into a supercell and into
-    volume-scaled copies; one MD is run per resulting cell. The MD can follow any
+    volume-scaled copies; one MD is run per resulting cell. A structure with
+    ``properties["is_md_cell"]`` (``IS_MD_CELL``), e.g. a frame of an earlier MD,
+    already is a supercell: it is only scaled. The MD can follow any
     combination of quenching (cooling) and heating stages, such as:
 
     - isothermal equilibration
@@ -124,9 +137,15 @@ class ScaledMDMaker(Maker):
         structures = (
             [structure] if isinstance(structure, Structure) else list(structure)
         )
+        # copies with their own properties, as the IS_MD_CELL mark is not handed on
+        structures = [s.copy() for s in structures]
+        is_md_cell = [s.properties.pop(IS_MD_CELL, False) for s in structures]
         if self.supercell_matrix is not None:
             logger.info(f"Applying supercell_matrix:\n{self.supercell_matrix}")
-            structures = [s * self.supercell_matrix for s in structures]
+            structures = [  # an MD cell already is a supercell
+                s if md_cell else s * self.supercell_matrix
+                for s, md_cell in zip(structures, is_md_cell)
+            ]
             logger.info(f"Atoms per supercell: {[len(s) for s in structures]}")
             n_max = max(len(s) for s in structures)
             if n_max > 1000:
@@ -179,6 +198,50 @@ class ScaledMDMaker(Maker):
         return Response(
             replace=Flow([*md_jobs, collec_trajs]), output=collec_trajs.output
         )
+
+
+def md_with_fitted_mlip(
+    maker: ScaledMDMaker, mlip: dict, isolated_atom_energies: dict | None = None
+) -> ScaledMDMaker:
+    """
+    Return a copy of ``maker`` whose MD runs on a fitted MLIP.
+
+    The MLIP is loaded like for the RSS relaxations (``load_mlip_calculator``), so
+    every type autoplex fits and relaxes with works here: GAP, J-ACE, P-ACE, NequIP,
+    M3GNet and MACE.
+
+    Parameters
+    ----------
+    maker : ScaledMDMaker
+        MD settings (temperature profile, supercell, ...); left unchanged.
+    mlip : dict
+        ``{"mlip_type": ..., "mlip_path": ...}`` as returned by the fit;
+        ``mlip_path`` is the folder of the fitted model.
+    isolated_atom_energies : dict | None
+        E0 per atomic number; needed for NequIP.
+
+    Returns
+    -------
+    ScaledMDMaker
+        Same settings, with the force field of ``mlip``.
+    """
+    md = maker.md_maker
+    # a new MD maker: atomate2 derives the calculator from force_field_name on creation
+    md = replace(
+        md,
+        force_field_name=dict(_FITTED_MLIP_LOADER),
+        calculator_kwargs={
+            "mlip_type": mlip["mlip_type"],
+            "mlip_path": str(mlip["mlip_path"]),
+            "device": md.calculator_kwargs.get("device"),  # None: chosen before the MD
+            "isolated_atom_energies": isolated_atom_energies,
+        },
+        # drop the name of the old force field, which atomate2 stored here
+        task_document_kwargs={
+            k: v for k, v in md.task_document_kwargs.items() if k != "force_field_name"
+        },
+    )
+    return replace(maker, md_maker=md)
 
 
 def _prepare_calculator(md_maker: ForceFieldMDMaker) -> None:

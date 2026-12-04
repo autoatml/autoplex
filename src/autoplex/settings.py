@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import warnings
+from copy import copy
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
 
 from monty.serialization import loadfn
-from pydantic import Field, model_validator
+from pydantic import Field, create_model, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from autoplex._basemodel import AutoplexBaseModel
 from autoplex.fitting.mlip_hypers import MLIPHypers
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -20,7 +25,11 @@ logging.basicConfig(
 
 __all__ = [
     "AutoplexSettings",
+    "GenerationConfig",
+    "IterativeFitConfig",
+    "MDConfig",
     "MLIPHypers",
+    "Method",
     "RssConfig",
 ]
 
@@ -515,6 +524,501 @@ class RssConfig(AutoplexBaseModel):
             del config_params[key]
 
         return cls(**config_params)
+
+
+# Iterative fit configuration: data generation, labelling and fitting, round by round
+
+# Generation methods; each has a ``_<method>`` builder in StructureGenerationMaker.
+Method = Literal["rss", "md"]
+
+
+def _rss_group(name: str, doc: str, keys: list[str]) -> type[AutoplexBaseModel]:
+    """
+    Make a group of RssConfig settings, e.g. those of the DFT labelling.
+
+    The fields keep the names, types, defaults and descriptions they have in RssConfig,
+    so a group reads like the matching part of an rss_config.yaml.
+    """
+    fields: dict[str, Any] = {
+        key: (RssConfig.model_fields[key].annotation, copy(RssConfig.model_fields[key]))
+        for key in keys
+    }
+    return create_model(
+        name, __base__=AutoplexBaseModel, __doc__=doc, __module__=__name__, **fields
+    )
+
+
+DFTConfig = _rss_group(
+    "DFTConfig",
+    "DFT labelling of the selected structures; isolated atoms and dimers in round 0 only. "
+    "RSS structures get config_types (initial in round 0, then the second type while kt > 0.1, "
+    "then the last), the structures of other methods their name (e.g. md). The GAP "
+    "regularization fits md loosely, all others by their distance to the convex hull.",
+    [
+        "config_types",
+        "include_isolated_atom",
+        "isolatedatom_box",
+        "e0_spin",
+        "include_dimer",
+        "dimer_box",
+        "dimer_range",
+        "dimer_num",
+        "custom_incar",
+        "custom_potcar",
+    ],
+)
+DatasetConfig = _rss_group(
+    "DatasetConfig",
+    "Collection of the labelled data into the training and test sets.",
+    [
+        "dft_ref_file",
+        "test_ratio",
+        "disable_testing",
+        "regularization",
+        "retain_existing_sigma",
+        "scheme",
+        "reg_minmax",
+        "distillation",
+        "force_max",
+        "force_label",
+        "pre_database_dir",
+    ],
+)
+FittingConfig = _rss_group(
+    "FittingConfig",
+    "The MLIP fitted in every round.",
+    [
+        "mlip_type",
+        "mlip_hypers",
+        "ref_energy_name",
+        "ref_force_name",
+        "ref_virial_name",
+        "auto_delta",
+        "num_processes_fit",
+        "device_for_fitting",
+    ],
+)
+LoopConfig = _rss_group(
+    "LoopConfig",
+    "When the rounds stop, and where an earlier run resumes.",
+    [
+        "stop_criterion",
+        "max_iteration_number",
+        "train_from_scratch",
+        "resume_from_previous_state",
+        "current_iter_index",
+    ],
+)
+
+
+class MDConfig(AutoplexBaseModel):
+    """
+    MD settings: atomate2's ForceFieldMDMaker, run by autoplex's ScaledMDMaker.
+
+    Every round, the MD starts from the ``num_starting_structures`` structures of the
+    dataset so far that are closest to its convex hull (that of the GAP regularization,
+    ``dataset.scheme``; lowest energy per atom among
+    equally close ones) and that no MD has run on yet; from the input structure while
+    there is no dataset.
+
+    Without a force field of its own (``force_field_md`` with ``force_field_name``
+    null or left out), e.g. without a foundation model, the MD always runs on the MLIP
+    fitted in the round before, so it starts in round 1 (round 0, which has none, needs
+    another method, e.g. RSS), or in the first round of a resumed run.
+    """
+
+    force_field_md: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "force_field_name": "MLFF.MACE_MPA_0",
+            "ensemble": "nvt",
+        },
+        description="Keyword arguments for atomate2's ForceFieldMDMaker: "
+        "force field, ensemble, time step, ... force_field_name null (or left out): no "
+        "force field of its own, so the MD runs on the fitted MLIP, from round 1 on.",
+    )
+    temperature_list: list[float] = Field(
+        default_factory=list,
+        description="Stage temperatures of a quench or anneal profile; "
+        "empty: the temperature of force_field_md.",
+    )
+    eqm_step_list: list[int] | None = Field(
+        default=None, description="MD steps to hold each stage temperature."
+    )
+    rate_list: list[float] | None = Field(
+        default=None, description="MD steps per kelvin for each ramp between stages."
+    )
+    ramp_step_list: list[int] | None = Field(
+        default=None, description="MD steps for each ramp between stages."
+    )
+    volume_custom_scale_factors: list[float] | None = Field(
+        default=None, description="Volume scale factors; one MD per factor."
+    )
+    supercell_matrix: list[list[int]] | None = Field(
+        default=None,
+        description="Supercell matrix ScaledMDMaker applies to the starting structures, "
+        "except to MD frames, which already are supercells.",
+    )
+    num_starting_structures: int = Field(
+        default=1,
+        ge=1,
+        description="Number of structures the MD starts from per round: those of the "
+        "dataset so far closest to its convex hull that no MD ran on yet. Each runs "
+        "once per volume scale factor. Round 0 without a dataset: the input structure only.",
+    )
+    switch_to_mlip_at: int | None = Field(
+        default=None,
+        description="Round from which on the MD runs on the MLIP fitted in the round "
+        "before, instead of the force field of force_field_md; None: never. An MD "
+        "without a force field of its own always runs on the fitted MLIP.",
+    )
+
+    @property
+    def has_own_force_field(self) -> bool:
+        """Whether the MD has a force field of its own; without one, it needs a fitted MLIP."""
+        return self.force_field_md.get("force_field_name") is not None
+
+
+class SelectionConfig(AutoplexBaseModel):
+    """How many and which candidates of a round are selected for labelling."""
+
+    method: Literal["cur", "random", "uniform", "bcur1s", "bcur2i"] = Field(
+        default="cur",
+        description="Selection algorithm (see sample_data). bcur1s and bcur2i weight the "
+        "candidates by their MLIP enthalpy (Boltzmann), so they apply from round 1 on; "
+        "round 0 uses cur instead.",
+    )
+    first_round: int | None = Field(
+        default=100,
+        description="Structures selected in round 0, from the candidates of all methods "
+        "together; None keeps every candidate.",
+    )
+    per_round: int = Field(
+        default=100,
+        description="Structures selected in every later round, from the candidates of all "
+        "methods together.",
+    )
+    random_seed: int | None = Field(
+        default=None, description="Seed for a reproducible selection."
+    )
+    initial_kt: float = Field(
+        default=0.3,
+        description="Boltzmann temperature kt (eV) of the first round with an MLIP (round 1, "
+        "or after resuming from a state without kt); as in RssMaker, it drops by 0.1 per round, "
+        "down to 0.1. While kt > 0.1, rounds are labelled as the second config type "
+        "(e.g. traj_early), then as the last one.",
+    )
+    bcur_params: BcurParams = Field(
+        default_factory=BcurParams,
+        description="Parameters of the (Boltzmann) CUR selection.",
+    )
+
+
+def _unknown_setting(name: str, known: list[str], where: str) -> str:
+    """Return the error message for an unknown setting, with the closest known names."""
+    close = difflib.get_close_matches(name, known, n=3)
+    hint = f" Did you mean {', '.join(close)}?" if close else ""
+    return f"Unknown setting {name!r} in {where}.{hint}"
+
+
+class _SectionedConfig(AutoplexBaseModel):
+    """
+    Settings in sections, as in auto_config.yaml; any of them can be overridden.
+
+    ``_SECTIONS`` gives the sections by their path, e.g. "generation.md", in the order
+    in which a setting given by its name alone is looked up.
+    """
+
+    _SECTIONS: ClassVar[dict[str, type[AutoplexBaseModel]]] = {}
+
+    def with_overrides(self, overrides: dict[str, Any]) -> Self:
+        """
+        Return a copy with ``overrides``, each given by its section or by its name alone.
+
+        A section takes a dict of its settings, e.g. ``{"md": {"temperature_list":
+        [300]}}``, which also adds the section, or a whole new section, e.g. None to
+        remove it. A name alone goes to the first section that has it. Unknown names
+        raise a ValueError, and the values are validated as in the file. A dict for a
+        nested setting (e.g. ``custom_incar``) replaces it as a whole: what it leaves out
+        gets its default, as with RssMaker.
+
+        Parameters
+        ----------
+        overrides : dict[str, Any]
+            Settings by name or by section.
+
+        Returns
+        -------
+        Self
+            A new config; this one is left unchanged.
+        """
+        config = self.model_copy(deep=True)
+        groups = {
+            path.split(".")[0] for path in self._SECTIONS if "." in path
+        }  # e.g. generation
+        for name, value in overrides.items():
+            if name in self._SECTIONS:
+                config._override_section(name, value)
+            elif name in groups and isinstance(
+                value, dict
+            ):  # e.g. {"generation": {"md": {...}}}
+                for section, settings in value.items():
+                    config._override_section(f"{name}.{section}", settings)
+            elif (
+                name in type(self).model_fields
+            ):  # outside the sections, e.g. jobprefix
+                setattr(config, name, value)
+            else:
+                config._override_setting(name, value)
+        return config
+
+    def _override_setting(self, name: str, value: Any) -> None:
+        """Set a setting given by its name alone, in the first section that has it."""
+        path = next(
+            (p for p, model in self._SECTIONS.items() if name in model.model_fields),
+            None,
+        )
+        if path is None:
+            known = [
+                *type(self).model_fields,
+                *(k for m in self._SECTIONS.values() for k in m.model_fields),
+            ]
+            raise ValueError(_unknown_setting(name, known, type(self).__name__))
+        section = self._section(path)
+        if section is None:
+            raise ValueError(
+                f"{name} is a setting of {path}, which this config does not have; "
+                "add that section first, as in auto_config.yaml."
+            )
+        section.update_parameters({name: value})  # validated on assignment
+
+    def _section(self, path: str) -> AutoplexBaseModel | None:
+        """Return the section at ``path``, e.g. "generation.md" (None if there is none)."""
+        section = self
+        for name in path.split("."):
+            section = getattr(section, name)
+        return section
+
+    def _override_section(self, path: str, settings: Any) -> None:
+        """Update section ``path`` with a dict of settings, or replace it (e.g. by None or a file)."""
+        if path not in self._SECTIONS:
+            raise ValueError(
+                f"Unknown section {path}; the sections are {list(self._SECTIONS)}."
+            )
+        if isinstance(settings, dict):  # every name must belong to the section
+            model = self._SECTIONS[path]
+            known = [
+                *model.model_fields,
+                *(["from_file"] if model is RssConfig else []),
+            ]
+            if unknown := [key for key in settings if key not in known]:
+                raise ValueError(_unknown_setting(unknown[0], known, path))
+        section = self._section(path)
+        if (
+            isinstance(settings, dict)
+            and "from_file" not in settings
+            and section is not None
+        ):
+            section.update_parameters(settings)
+        else:  # a new or replaced section, validated as in the file
+            parent, _, name = path.rpartition(".")
+            setattr(self._section(parent) if parent else self, name, settings)
+
+
+class GenerationConfig(_SectionedConfig):
+    """
+    How the candidates are generated: every method with settings here runs.
+
+    The generation section of auto_config.yaml, which ``StructureGenerationMaker`` takes.
+    """
+
+    _SECTIONS: ClassVar[dict[str, type[AutoplexBaseModel]]] = {
+        "rss": RssConfig,
+        "md": MDConfig,
+    }
+
+    rss: RssConfig | None = Field(
+        default=None,
+        description="RSS settings: an RssConfig, inline or as the path of an "
+        "rss_config.yaml (with overrides: {from_file: path, key: value, ...}). Only its "
+        "buildcell and relaxation settings are used; the rest comes from the other groups. "
+        "Its rss_group is not used: RSS structures are fitted by their distance to the "
+        "convex hull in every round, as RssMaker's default (traj).",
+    )
+    md: MDConfig | None = Field(default=None, description="MD settings.")
+
+    @property
+    def methods(self) -> list[str]:
+        """The generation methods: those with settings here."""
+        return [
+            method for method in get_args(Method) if getattr(self, method) is not None
+        ]
+
+    @field_validator("rss", mode="before")
+    @classmethod
+    def load_rss_file(cls, rss: Any) -> Any:
+        """Load an rss_config.yaml given by its path, with the overrides next to it."""
+        if isinstance(rss, str | Path):
+            rss = {"from_file": rss}
+        if isinstance(rss, dict) and "from_file" in rss:
+            overrides = {key: value for key, value in rss.items() if key != "from_file"}
+            rss = RssConfig.from_file(rss["from_file"])
+            rss.update_parameters(overrides)
+        return rss
+
+
+class IterativeFitConfig(_SectionedConfig):
+    """
+    A model describing the iterative fit: data generation, labelling and fitting, round by round.
+
+    Configures ``IterativeMaker``, grouped by the steps of a round. Most settings keep
+    their names and defaults from RssConfig; an RssConfig converts into this model with
+    ``from_rss_config``.
+    """
+
+    jobprefix: str = Field(
+        default="",
+        description="Name of the calculation used in the jobmanager as prefix.",
+    )
+    generation: GenerationConfig = Field(
+        default_factory=lambda: GenerationConfig(rss=RssConfig()),
+        description="Generation methods and their settings; RSS only by default.",
+    )
+    selection: SelectionConfig = Field(default_factory=SelectionConfig)
+    dft: DFTConfig = Field(default_factory=DFTConfig)
+    dataset: DatasetConfig = Field(default_factory=DatasetConfig)
+    fitting: FittingConfig = Field(default_factory=FittingConfig)
+    loop: LoopConfig = Field(default_factory=LoopConfig)
+
+    # A setting given by its name alone goes to the first section that has it:
+    # generation.rss comes last, as the workflow takes the names RssConfig shares with
+    # other sections (e.g. include_dimer) from those.
+    _SECTIONS: ClassVar[dict[str, type[AutoplexBaseModel]]] = {
+        "selection": SelectionConfig,
+        "dft": DFTConfig,
+        "dataset": DatasetConfig,
+        "fitting": FittingConfig,
+        "loop": LoopConfig,
+        "generation.md": MDConfig,
+        "generation.rss": RssConfig,
+    }
+
+    @property
+    def methods(self) -> list[str]:
+        """The generation methods: those with settings under ``generation``."""
+        return self.generation.methods
+
+    @model_validator(mode="after")
+    def check_methods(self) -> IterativeFitConfig:
+        """Check that a generation method is set up, and that round 0 has one that can run."""
+        if not self.methods:
+            raise ValueError(
+                f"generation needs the settings of at least one method: {get_args(Method)}."
+            )
+        if (
+            self.loop.train_from_scratch
+            and self.methods == ["md"]
+            and not self.generation.md.has_own_force_field
+        ):
+            raise ValueError(
+                "Round 0 has no fitted MLIP yet, so an MD without a force field of its own "
+                "(generation.md.force_field_md.force_field_name: null) cannot run in it: add rss "
+                "(the MD then starts in round 1), give the MD a force field, or resume from a fitted MLIP."
+            )
+        return self
+
+    @classmethod
+    def from_file(cls, filename: str | Path) -> IterativeFitConfig:
+        """
+        Load the configuration from a YAML or JSON file.
+
+        A path given for ``generation.rss`` is taken relative to ``filename``.
+        """
+        params = loadfn(filename)
+        rss = (params.get("generation") or {}).get("rss")
+        here = Path(filename).parent
+        if isinstance(rss, str):
+            params["generation"]["rss"] = str(here / rss)
+        elif isinstance(rss, dict) and "from_file" in rss:
+            rss["from_file"] = str(here / rss["from_file"])
+        return cls(**params)
+
+    @classmethod
+    def from_rss_config(cls, rss: RssConfig) -> IterativeFitConfig:
+        """Convert an RssConfig: RSS only, every group filled from ``rss``."""
+
+        def settings(group: type[AutoplexBaseModel]) -> dict[str, Any]:
+            copied = rss.model_copy(deep=True)  # the groups share no objects
+            return {key: getattr(copied, key) for key in group.model_fields}
+
+        return cls(
+            jobprefix=rss.jobprefix or "",
+            generation=GenerationConfig(rss=rss.model_copy(deep=True)),
+            selection=SelectionConfig(
+                first_round=(
+                    sum(rss.num_of_initial_selected_structs)
+                    if rss.initial_selection_enabled
+                    else None
+                ),
+                per_round=rss.num_of_rss_selected_structs,
+                random_seed=rss.random_seed,
+                method=rss.rss_selection_method or "cur",
+                initial_kt=rss.initial_kt,
+                bcur_params=rss.bcur_params.model_copy(deep=True),
+            ),
+            dft=DFTConfig(**settings(DFTConfig)),
+            dataset=DatasetConfig(**settings(DatasetConfig)),
+            fitting=FittingConfig(**settings(FittingConfig)),
+            loop=LoopConfig(**settings(LoopConfig)),
+        )
+
+    def ignored_rss_settings(self) -> list[str]:
+        """
+        List the settings that ``generation.rss`` sets but the workflow does not take from it.
+
+        Only settings set explicitly (e.g. in its file) count: those that differ from
+        their group, and an rss_group with initial, which would fit RSS structures loosely
+        (the workflow fits them as rss_group traj).
+        """
+        rss = self.generation.rss
+        if rss is None:
+            return []
+        replaced = [
+            key
+            for group in (self.dft, self.dataset, self.fitting, self.loop)
+            for key in type(group).model_fields
+            if key in rss.model_fields_set and getattr(rss, key) != getattr(group, key)
+        ]
+        rss_groups = (
+            [rss.rss_group] if isinstance(rss.rss_group, str) else rss.rss_group
+        )
+        return replaced + (["rss_group"] if "initial" in rss_groups else [])
+
+    def with_overrides(self, overrides: dict[str, Any]) -> IterativeFitConfig:
+        """
+        Return a copy with ``overrides``: any setting that auto_config.yaml can hold.
+
+        A setting is given by its section, as in the file (e.g. ``{"selection":
+        {"per_round": 50}}``, or ``{"generation": {"md": {...}}}``, which also adds a
+        method, or removes it with None), or by its name alone (e.g.
+        ``{"per_round": 50}``). A name alone goes to the section the workflow reads it
+        from: names that RssConfig shares with another section (e.g. ``include_dimer``,
+        ``random_seed``) to that section, RSS-only names (e.g. ``max_steps``) to
+        ``generation.rss``. Unknown names raise a ValueError, and the values are
+        validated as in the file. A dict for a nested setting (e.g. ``custom_incar`` or
+        ``bcur_params``) replaces it as a whole: what it leaves out gets its default,
+        as with RssMaker.
+
+        Parameters
+        ----------
+        overrides : dict[str, Any]
+            Settings by name or by section.
+
+        Returns
+        -------
+        IterativeFitConfig
+            A new config; this one is left unchanged.
+        """
+        return super().with_overrides(overrides).check_methods()
 
 
 SETTINGS = AutoplexSettings()

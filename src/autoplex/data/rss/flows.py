@@ -22,7 +22,7 @@ from autoplex.data.rss.jobs import (
 )
 from autoplex.settings import RssConfig
 
-__all__ = ["BuildMultiRandomizedStructure"]
+__all__ = ["BuildMultiRandomizedStructure", "RssStructureMaker"]
 
 
 @dataclass
@@ -187,8 +187,18 @@ class RssStructureMaker(Maker):
     include_relax_path: bool
         If True, return all frames of the relaxation trajectories.
         If False, return only the final relaxed structures.
+        Only used if ``return_files`` is False.
+    iteration_index: str
+        Label of the relaxation round, e.g. "1th" (used in the trajectory file names).
+    isolated_atom_energies: dict | None
+        E0 per atomic number; only needed to relax with NequIP.
+    return_files: bool
+        If True (default), return a flat list of candidate files: one trajectory file per
+        relaxation (failed relaxations dropped), or the buildcell files if not relaxed.
+        If False, return the output of ``collect_rss_structures`` as before.
     extxyz_file: str
         Name of the extxyz file all returned structures are written to.
+        Only used if ``return_files`` is False.
     jobprefix: str
         Prefix that precedes the jobname.
 
@@ -200,9 +210,12 @@ class RssStructureMaker(Maker):
     mlip_path: str | Path | None = None
     include_relax_path: bool = True
     extxyz_file: str = "rss_structures.extxyz"
+    iteration_index: str = "0th"
+    isolated_atom_energies: dict | None = None
+    return_files: bool = True
     jobprefix: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self):  # noqa: D105
         self.name = f"{self.jobprefix}{self.name}"
 
     @job
@@ -217,8 +230,9 @@ class RssStructureMaker(Maker):
 
         Returns
         -------
-        dict
-            Output of :func:`collect_rss_structures`.
+        list[str] | dict
+            Output of :func:`collect_rss_files` (``return_files=True``) or
+            of :func:`collect_rss_structures` (``return_files=False``).
         """
         config = self.rss_config.model_copy(deep=True)
         if kwargs:
@@ -228,10 +242,12 @@ class RssStructureMaker(Maker):
 
         if self.relax_structures and self.mlip_path is None:
             raise ValueError("'mlip_path' must be set when 'relax_structures' is True.")
-        if self.relax_structures and p["mlip_type"] == "NEQUIP":
-            raise ValueError(
-                "NequIP relaxation needs isolated-atom energies and is not supported here."
-            )
+        if (
+            self.relax_structures
+            and p["mlip_type"] == "NEQUIP"
+            and self.isolated_atom_energies is None
+        ):
+            raise ValueError("NequIP relaxation needs isolated-atom energies.")
 
         generate = BuildMultiRandomizedStructure(
             tag=p["tag"],
@@ -255,7 +271,7 @@ class RssStructureMaker(Maker):
             relax = do_rss_multi_node(
                 mlip_type=p["mlip_type"],
                 mlip_path=self.mlip_path,
-                iteration_index="0th",
+                iteration_index=self.iteration_index,
                 structure_paths=generate.output,
                 scalar_pressure_method=p["scalar_pressure_method"],
                 scalar_exp_pressure=p["scalar_exp_pressure"],
@@ -270,6 +286,7 @@ class RssStructureMaker(Maker):
                 hookean_repul=p["hookean_repul"],
                 hookean_paras=p.get("hookean_paras"),
                 keep_symmetry=p["keep_symmetry"],
+                isolated_atom_energies=self.isolated_atom_energies,
                 num_processes_rss=p["num_processes_rss"],
                 device=p["device_for_rss"],
                 num_groups=p["num_groups"],
@@ -279,12 +296,19 @@ class RssStructureMaker(Maker):
             jobs.append(relax)
             traj_paths = relax.output
 
-        collect = collect_rss_structures(
-            structure_paths=generate.output,
-            traj_paths=traj_paths,
-            include_relax_path=self.include_relax_path,
-            extxyz_file=self.extxyz_file,
-        )
+        if (
+            self.return_files
+        ):  # paths only: the frames stay on disk, not in the job store
+            collect = collect_rss_files(
+                structure_paths=generate.output, traj_paths=traj_paths
+            )
+        else:
+            collect = collect_rss_structures(
+                structure_paths=generate.output,
+                traj_paths=traj_paths,
+                include_relax_path=self.include_relax_path,
+                extxyz_file=self.extxyz_file,
+            )
         collect.name = f"{self.jobprefix}{collect.name}"
         jobs.append(collect)
 
@@ -299,7 +323,7 @@ def collect_rss_structures(
     extxyz_file: str = "rss_structures.extxyz",
 ) -> dict:
     """
-    Collect RSS structures, add isolated atoms and dimers, and write them to extxyz.
+    Collect RSS structures and write them to extxyz.
 
     Parameters
     ----------
@@ -342,3 +366,36 @@ def collect_rss_structures(
         "structures": [adaptor.get_structure(atoms) for atoms in structures],
         "extxyz_file": os.path.abspath(extxyz_file),
     }
+
+
+@job
+def collect_rss_files(
+    structure_paths: list[str], traj_paths: list | None = None
+) -> list[str]:
+    """
+    List the RSS candidates as files, without loading them.
+
+    Parameters
+    ----------
+    structure_paths: list[str]
+        extxyz files with the generated (buildcell) structures, one per batch.
+    traj_paths: list | None
+        Output of ``do_rss_multi_node``: one trajectory file per relaxation (nested lists,
+        ``None`` for failed relaxations). If None, the buildcell files are returned.
+
+    Returns
+    -------
+    list[str]
+        Absolute paths: one per relaxation (failed ones dropped), or one per buildcell batch.
+    """
+    paths = structure_paths if traj_paths is None else traj_paths
+    files = [
+        os.path.abspath(p)
+        for p in flatten(paths, recursive=True)
+        if p is not None and Path(p).exists()
+    ]
+    if not files:
+        raise ValueError(
+            "No RSS candidates: nothing was generated or all relaxations failed."
+        )
+    return files

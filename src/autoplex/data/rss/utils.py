@@ -12,6 +12,7 @@ from typing import Literal
 import ase.io
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import Calculator
 from ase.constraints import (
     FixConstraint,
     FixSymmetry,
@@ -308,83 +309,35 @@ class HookeanRepulsion(FixConstraint):
         return f"Hookean({self.index}) to plane"
 
 
-def process_rss(
-    atom: Atoms,
+def load_mlip_calculator(
     mlip_type: str,
     mlip_path: str | Path,
-    output_file_name: str = "RSS_relax_results",
-    scalar_pressure_method: str = "exp",
-    scalar_exp_pressure: float = 100,
-    scalar_pressure_exponential_width: float = 0.2,
-    scalar_pressure_low: float = 0,
-    scalar_pressure_high: float = 50,
-    max_steps: int = 1000,
-    force_tol: float = 0.01,
-    stress_tol: float = 0.01,
-    hookean_repul: bool = False,
-    hookean_paras: dict | None = None,
-    write_traj: bool = True,
     device: str = "cpu",
     isolated_atom_energies: dict[int, float] | None = None,
-    config_type: str = "traj",
-    keep_symmetry: bool = True,
-) -> str | None:
-    """Run RSS on a single thread using MLIPs.
+) -> Calculator:
+    """
+    Load an MLIP fitted by autoplex as an ASE calculator.
+
+    Used for the RSS relaxations and, via ``autoplex.data.md.flows.md_with_fitted_mlip``,
+    for MD with a fitted MLIP.
 
     Parameters
     ----------
-    atom: Atoms
-        ASE Atoms object representing the atomic configuration.
     mlip_type: str
         Choose one specific MLIP type:
-        'GAP' | 'J-ACE' | 'P-ACE' | 'NequIP' | 'M3GNet' | 'MACE'.
+        'GAP' | 'J-ACE' | 'P-ACE' | 'NEQUIP' | 'M3GNET' | 'MACE'.
     mlip_path: str | Path
-        Path to the MLIP model.
-    output_file_name: str
-        Prefix for the trajectory/log file name. The actual output file name
-        may be composed of this prefix, an index, and file types.
-    scalar_pressure_method: str
-        Method for adding external pressures. Default is 'exp'.
-    scalar_exp_pressure: float
-        Scalar exponential pressure. Default is 100.
-    scalar_pressure_exponential_width: float
-        Width for scalar pressure exponential. Default is 0.2.
-    scalar_pressure_low: float
-        Low limit for scalar pressure. Default is 0.
-    scalar_pressure_high: float
-        High limit for scalar pressure. Default is 50.
-    max_steps: int
-        Maximum number of steps for relaxation. Default is 1000.
-    force_tol: float
-        Force residual tolerance for relaxation. Default is 0.01.
-    stress_tol: float
-        Stress residual tolerance for relaxation. Default is 0.01.
-    hookean_repul: bool
-        If true, apply Hookean repulsion. Default is False.
-    hookean_paras: dict[tuple[int, int], tuple[float, float]]
-        Parameters for Hookean repulsion as a dictionary of tuples. Default is None.
-    write_traj: bool
-        If true, write trajectory of RSS. Default is True.
+        Path to the fitted MLIP (the ``mlip_path`` of the fit).
     device: str
         Specify the device to use: "cuda" or "cpu".
-    isolated_atom_energies: dict
-        Dictionary of isolated atoms energies.
-    config_type: str
-        Specify the type of configurations generated from RSS.
-    keep_symmetry: bool
-        If true, preserve symmetry during relaxation.
+    isolated_atom_energies: dict[int, float] | None
+        Dictionary of isolated atoms energies; needed for NequIP.
 
     Returns
     -------
-    str | None
-        Output string containing path for the results of the RSS relaxation.
+    Calculator
+        ASE calculator of the fitted MLIP.
     """
-    if hookean_paras is not None:
-        hookean_paras = {
-            ast.literal_eval(k) if isinstance(k, str) else k: v
-            for k, v in hookean_paras.items()
-        }
-
     if mlip_type == "GAP":
         gap_label = os.path.join(mlip_path, "gap_file.xml")
         gap_control = "Potential xml_label=" + extract_gap_label(gap_label)
@@ -490,6 +443,96 @@ def process_rss(
         mace_label = os.path.join(mlip_path, "checkpoints/MACE_model_run-123.model")
 
         pot = MACECalculator(model_paths=mace_label, device=device)
+
+    else:
+        raise ValueError(f"Unknown mlip_type {mlip_type!r}.")
+
+    return pot
+
+
+def process_rss(
+    atom: Atoms,
+    mlip_type: str,
+    mlip_path: str | Path,
+    output_file_name: str = "RSS_relax_results",
+    scalar_pressure_method: str = "exp",
+    scalar_exp_pressure: float = 100,
+    scalar_pressure_exponential_width: float = 0.2,
+    scalar_pressure_low: float = 0,
+    scalar_pressure_high: float = 50,
+    max_steps: int = 1000,
+    force_tol: float = 0.01,
+    stress_tol: float = 0.01,
+    hookean_repul: bool = False,
+    hookean_paras: dict | None = None,
+    write_traj: bool = True,
+    device: str = "cpu",
+    isolated_atom_energies: dict[int, float] | None = None,
+    config_type: str = "traj",
+    keep_symmetry: bool = True,
+) -> str | None:
+    """Run RSS on a single thread using MLIPs.
+
+    Parameters
+    ----------
+    atom: Atoms
+        ASE Atoms object representing the atomic configuration.
+    mlip_type: str
+        Choose one specific MLIP type:
+        'GAP' | 'J-ACE' | 'P-ACE' | 'NequIP' | 'M3GNet' | 'MACE'.
+    mlip_path: str | Path
+        Path to the MLIP model.
+    output_file_name: str
+        Prefix for the trajectory/log file name. The actual output file name
+        may be composed of this prefix, an index, and file types.
+    scalar_pressure_method: str
+        Method for adding external pressures. Default is 'exp'.
+    scalar_exp_pressure: float
+        Scalar exponential pressure. Default is 100.
+    scalar_pressure_exponential_width: float
+        Width for scalar pressure exponential. Default is 0.2.
+    scalar_pressure_low: float
+        Low limit for scalar pressure. Default is 0.
+    scalar_pressure_high: float
+        High limit for scalar pressure. Default is 50.
+    max_steps: int
+        Maximum number of steps for relaxation. Default is 1000.
+    force_tol: float
+        Force residual tolerance for relaxation. Default is 0.01.
+    stress_tol: float
+        Stress residual tolerance for relaxation. Default is 0.01.
+    hookean_repul: bool
+        If true, apply Hookean repulsion. Default is False.
+    hookean_paras: dict[tuple[int, int], tuple[float, float]]
+        Parameters for Hookean repulsion as a dictionary of tuples. Default is None.
+    write_traj: bool
+        If true, write trajectory of RSS. Default is True.
+    device: str
+        Specify the device to use: "cuda" or "cpu".
+    isolated_atom_energies: dict
+        Dictionary of isolated atoms energies.
+    config_type: str
+        Specify the type of configurations generated from RSS.
+    keep_symmetry: bool
+        If true, preserve symmetry during relaxation.
+
+    Returns
+    -------
+    str | None
+        Output string containing path for the results of the RSS relaxation.
+    """
+    if hookean_paras is not None:
+        hookean_paras = {
+            ast.literal_eval(k) if isinstance(k, str) else k: v
+            for k, v in hookean_paras.items()
+        }
+
+    pot = load_mlip_calculator(
+        mlip_type,
+        mlip_path,
+        device=device,
+        isolated_atom_energies=isolated_atom_energies,
+    )
 
     unique_starting_index = atom.info["unique_starting_index"]
     log_file = output_file_name + "_" + str(unique_starting_index) + ".log"
@@ -729,3 +772,17 @@ def split_structure_into_groups(structures: list, num_groups: int) -> list[list]
         start_index += group_size
 
     return structure_groups
+
+
+def process_hookean_paras(paras: dict | None) -> dict | None:
+    """Convert '(14, 14)'-style config keys into (14, 14) int tuples."""
+    if paras is None:
+        return None
+    return {
+        (
+            k
+            if isinstance(k, tuple)
+            else tuple(int(i) for i in k.strip("()").split(","))
+        ): tuple(v)
+        for k, v in paras.items()
+    }

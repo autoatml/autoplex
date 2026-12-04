@@ -1,0 +1,99 @@
+# Settings of the iterative fit (autoplex.auto.unified.flows.IterativeMaker):
+# generate data, label it and fit an MLIP, round by round.
+# Load with IterativeFitConfig.from_file("auto_config.yaml"), or give the path itself:
+# IterativeMaker(config="auto_config.yaml"), StructureGenerationMaker(generation_config="auto_config.yaml").
+# Settings left out keep their defaults; most names and defaults are those of rss_config.yaml.
+# In Python, any setting can be overridden by its name alone or by its section, e.g.
+# IterativeMaker(config, config_kwargs={"per_round": 50}) or {"selection": {"per_round": 50}}.
+# StructureGenerationMaker takes the generation section alike, e.g.
+# StructureGenerationMaker(generation_config=config, generation_kwargs={"max_steps": 50}).
+
+jobprefix: ""
+
+generation:                         # every method with settings here runs (default: RSS only)
+  # An RssConfig, inline or as the path of an rss_config.yaml (relative to this file),
+  # e.g. `rss: rss_config.yaml` or `rss: {from_file: rss_config.yaml, tag: Si}`.
+  # Only its buildcell and relaxation settings are used.
+  rss:
+    tag: Si
+    generated_struct_numbers: [8000]
+    num_processes_buildcell: 128
+    scalar_pressure_method: exp     # the relaxations with the latest MLIP, from round 1 on
+    max_steps: 300
+    force_tol: 0.01
+    stress_tol: 0.01
+    num_processes_rss: 128
+    device_for_rss: cpu
+  md:                               # MD from the structures of the dataset so far closest to
+                                    # the convex hull (dataset.scheme, as the regularization)
+                                    # that no MD ran on yet
+                                    # (while nothing is labelled: the input structure)
+    force_field_md:                 # atomate2 ForceFieldMDMaker
+      force_field_name: MLFF.MACE_MPA_0   # null: no force field of its own (no foundation
+                                          # model): on the fitted MLIP, from round 1 on
+      ensemble: nvt
+      time_step: 1.0
+    temperature_list: [3000, 1500, 300]
+    eqm_step_list: [2000, 2000, 2000]
+    volume_custom_scale_factors: [0.95, 1.0, 1.05]
+    supercell_matrix: [[2, 0, 0], [0, 2, 0], [0, 0, 2]]  # not for MD frames: already supercells
+    num_starting_structures: 1      # MD starts per round, the closest to the hull first
+    switch_to_mlip_at: 3            # from round 3 on, MD runs on the latest MLIP; null: never
+                                    # (not needed with force_field_name: null)
+
+selection:
+  method: bcur2i                    # cur, random, uniform, or Boltzmann-weighted bcur1s/bcur2i
+                                    # (from round 1 on; round 0 uses cur)
+  first_round: 100                  # from the candidates of all methods together;
+                                    # null: label every candidate of round 0
+  per_round: 100                    # from the candidates of all methods together
+  random_seed: null
+  initial_kt: 0.3                   # Boltzmann kt (eV) of round 1 (and after resuming from a
+                                    # state without kt); then 0.1 less per round, down to 0.1
+
+dft:                                # DFT labelling
+  config_types: [initial, traj_early, traj]   # RSS: round 0; then while kt > 0.1; then.
+                                    # Other methods: their name (md). The regularization fits
+                                    # md loosely, all others by their distance to the hull
+  include_isolated_atom: true       # round 0 only; false: the E0 of pre_database_dir
+  isolatedatom_box: [20.0, 20.0, 20.0]
+  e0_spin: false
+  include_dimer: true               # round 0 only
+  dimer_box: [20.0, 20.0, 20.0]
+  dimer_range: [1.0, 5.0]
+  dimer_num: 21
+  custom_incar:
+    ENCUT: 520.0
+    KSPACING: 0.2
+  custom_potcar: null
+
+dataset:                            # training and test sets
+  dft_ref_file: dft_ref.extxyz
+  test_ratio: 0.1
+  disable_testing: false
+  regularization: true
+  scheme: linear-hull               # hull of the regularization and the MD starts: E/atom
+                                    # over V/atom; volume-stoichiometry: also composition
+  distillation: false
+  pre_database_dir: null            # a database to start from
+
+fitting:
+  mlip_type: GAP                    # fitted in every round
+  mlip_hypers:                      # overrides of the default hyperparameters
+    GAP: {}
+  auto_delta: true
+  num_processes_fit: 32
+  device_for_fitting: cpu
+
+loop:
+  stop_criterion: 0.01              # stop once the test error is at most this
+  max_iteration_number: 25          # rounds on top of round 0
+  train_from_scratch: true          # false: resume an earlier run from the state below
+  resume_from_previous_state:       # the output of the last finished round; give all of it
+                                    # (also current_iter, kt, labelled_files, md_start_indices)
+    test_error: null
+    pre_database_dir: null
+    mlip_path: null
+    isolated_atom_energies: null
+  current_iter_index: 1             # the round a resumed run starts with, if the state has
+                                    # no current_iter
