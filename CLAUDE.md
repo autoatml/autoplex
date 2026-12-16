@@ -67,7 +67,7 @@ docker run --rm -v "$PWD":/workspace -w /workspace ghcr.io/autoatml/autoplex/aut
 - Mirror source paths: `src/autoplex/data/rss/jobs.py` → `tests/data/rss/test_jobs.py`.
 - Never run real DFT. Use the `tests/conftest.py` fixtures: `mock_vasp(ref_paths, fake_run_vasp_kwargs)` (reference dirs `tests/test_data/vasp/<name>/{inputs,outputs}`), `mock_castep`, `test_dir`, `clean_dir`, `memory_jobstore`.
 - Run flows with `jobflow.run_locally(..., ensure_success=True)`; compare floats with `pytest.approx`.
-- Clean up files written into `tests/test_data/`. Keep new reference data small and reuse existing data. Don't move or rename the model and reference files under `tests/test_data/`; tests load them by path.
+- Keep new reference data small and reuse existing data. Don't move or rename the model and reference files under `tests/test_data/`; tests load them by path.
 - **MLIP-specific tests:** guard them with `@pytest.mark.skipif` and add their node IDs to `tests/test_data/test-<mlip>.txt`, or the MLIP CI jobs won't run them. P-ACE tests are selected with `-k PACE`, so put `PACE` in their names.
 - Notebooks in `tutorials/` run in CI, so update them if you change an API they use.
 
