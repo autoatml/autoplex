@@ -14,7 +14,7 @@ from autoplex.data.common.flows import DFTStaticLabelling
 from autoplex.data.common.jobs import collect_dft_data, preprocess_data
 from autoplex.data.unified.flows import StructureGenerationMaker
 from autoplex.data.unified.jobs import (
-    label_structures,
+    assign_config_types,
     md_starting_structures,
     read_isolated_atom_energies,
     sample_candidates,
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from pymatgen.core.structure import Structure
 
     from autoplex.misc.castep.jobs import CastepStaticMaker
+    from autoplex.settings import FittingConfig
 
 __all__ = ["IterativeMaker"]
 
@@ -126,6 +127,7 @@ class IterativeMaker(Maker):
                 f"generation.rss sets {', '.join(ignored)}; the workflow takes these "
                 "from the dft, dataset, fitting and loop groups instead (rss_group: not used)."
             )
+        _fit_hypers(self.config.fitting)  # a clashing device fails now, not in round 0
 
     @job
     def make(self, structure: Structure | None = None):
@@ -281,10 +283,10 @@ class IterativeMaker(Maker):
         # 3. label all selected structures alike; isolated atoms and dimers in round 0 only.
         #    Config types: RSS structures get the type of the round, other methods their
         #    name (md)
-        labels = label_structures(
+        config_types = assign_config_types(
             structures=select.output, config_type=_config_type(dft.config_types, kt)
         )
-        labels.name = f"{config.jobprefix}{labels.name}"
+        config_types.name = f"{config.jobprefix}{config_types.name}"
         incar = dft.custom_incar
         label = DFTStaticLabelling(
             jobprefix=config.jobprefix,
@@ -299,7 +301,7 @@ class IterativeMaker(Maker):
             custom_potcar=dft.custom_potcar,
             static_energy_maker=self.static_energy_maker,
             static_energy_maker_isolated_atoms=self.static_energy_maker_isolated_atoms,
-        ).make(structures=select.output, config_type=labels.output)
+        ).make(structures=select.output, config_type=config_types.output)
 
         # 4. collect, add to the database so far, fit
         # RssMaker's default group: the regularization goes by the hull distance (md: loosely)
@@ -332,7 +334,6 @@ class IterativeMaker(Maker):
         )
         preprocess.name = f"{config.jobprefix}{preprocess.name}"
 
-        hypers = fitting.mlip_hypers.model_dump(by_alias=True, exclude_none=True)
         fit = MLIPFitMaker(
             jobprefix=config.jobprefix,
             mlip_type=fitting.mlip_type,
@@ -348,7 +349,7 @@ class IterativeMaker(Maker):
             isolated_atom_energies=e0,
             database_dir=preprocess.output,
             device=fitting.device_for_fitting,
-            **hypers[fitting.mlip_type],
+            **_fit_hypers(fitting),
         )
 
         output = {
@@ -365,7 +366,16 @@ class IterativeMaker(Maker):
                 None if md_starts is None else md_starts.output["used_indices"]
             ),
         }
-        jobs = [generate, select, labels, label, collect, *e0_jobs, preprocess, fit]
+        jobs = [
+            generate,
+            select,
+            config_types,
+            label,
+            collect,
+            *e0_jobs,
+            preprocess,
+            fit,
+        ]
         return ([] if md_starts is None else [md_starts]) + jobs, output
 
 
@@ -374,6 +384,24 @@ def _dataset_files(database_dir: str | None) -> list[str]:
     if database_dir is None:
         return []
     return [str(Path(database_dir) / name) for name in ("train.extxyz", "test.extxyz")]
+
+
+def _fit_hypers(fitting: FittingConfig) -> dict[str, Any]:
+    """Return the hyperparameters of ``fitting.mlip_type``, without a ``device``.
+
+    MLIPFitMaker.make takes the device once, from ``device_for_fitting``. A ``device``
+    among the hypers (MACE accepts one) may therefore only repeat it.
+    """
+    hypers = fitting.mlip_hypers.model_dump(by_alias=True, exclude_none=True)
+    hypers = hypers[fitting.mlip_type]
+    device = hypers.pop("device", fitting.device_for_fitting)
+    if device != fitting.device_for_fitting:
+        raise ValueError(
+            f"mlip_hypers.{fitting.mlip_type}.device={device!r} contradicts "
+            f"device_for_fitting={fitting.device_for_fitting!r}; "
+            "set the device with device_for_fitting only."
+        )
+    return hypers
 
 
 def _next_kt(initial_kt: float, last_kt: float | None) -> float:

@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from ase import Atoms
 
 __all__ = [
-    "label_structures",
+    "assign_config_types",
     "md_starting_structures",
     "read_isolated_atom_energies",
     "sample_candidates",
@@ -37,6 +37,8 @@ __all__ = [
 _ORIGIN = "generation_method"
 # config types of the dataset that are not bulk structures
 _NOT_BULK = ("IsolatedAtom", "dimer")
+# property by which bcur2i tells the trajectories (one per candidate file) apart
+_TRAJECTORY = "unique_starting_index"
 
 
 @job
@@ -59,14 +61,17 @@ def sample_candidates(
     ----------
     files : dict[str, list[str]]
         Candidate files per method, e.g. ``{"rss": [...], "md": [...]}``; every frame
-        of every file is a candidate.
+        of every file is a candidate, and every file is one trajectory (from round 1
+        on, a relaxation or an MD run).
     num_of_selection : int | None
         Number of structures to select from the candidates of all methods together, so
         the selection algorithm alone decides the mix. If None, every candidate is kept.
     selection_method : str
         Selection algorithm of ``sample_data``: "cur", "random", "uniform", or the
         Boltzmann-weighted "bcur1s" and "bcur2i", which need the MLIP energies that
-        relaxations and MD runs store with their frames.
+        relaxations and MD runs store with their frames. "bcur2i" selects among the
+        last frames of the trajectories first (the minima of the relaxations, the end
+        of the MD runs), then among all frames of the trajectories selected.
     bcur_params : dict | None
         Parameters of the (Boltzmann) CUR selection, e.g. the SOAP descriptor and ``kt``.
     isolated_atom_energies : dict | None
@@ -79,16 +84,26 @@ def sample_candidates(
     list[Structure]
         The selected structures of all methods.
     """
-    candidates = [
-        structure
+    # one trajectory per file, numbered, so that bcur2i finds them again
+    trajectories = [
+        trajectory
         for method, paths in files.items()
-        for structure in _read_candidates(paths, method)
+        for trajectory in _read_candidates(paths, method)
+        if trajectory  # an empty file has no last frame
     ]
-    if num_of_selection is not None:  # else: keep every candidate
+    for index, trajectory in enumerate(trajectories):
+        for structure in trajectory:
+            structure.properties[_TRAJECTORY] = index
+
+    if num_of_selection is None:  # keep every candidate
+        candidates = [
+            structure for trajectory in trajectories for structure in trajectory
+        ]
+    else:
         candidates = sample_data.original(
             selection_method=selection_method,
             num_of_selection=num_of_selection,
-            structure=candidates,
+            structure=trajectories,  # bcur2i keeps them apart, all others flatten them
             bcur_params=bcur_params,
             isolated_atom_energies=isolated_atom_energies,
             random_seed=random_seed,
@@ -101,7 +116,7 @@ def sample_candidates(
 
 
 @job
-def label_structures(structures: list[Structure], config_type: str) -> list[str]:
+def assign_config_types(structures: list[Structure], config_type: str) -> list[str]:
     """
     Return the config type of every structure.
 
@@ -329,24 +344,31 @@ def _geometry(
     )
 
 
-def _read_candidates(paths: list[str], method: str) -> list[Structure]:
+def _read_candidates(paths: list[str], method: str) -> list[list[Structure]]:
     """
     Read every frame of ``paths`` as a structure tagged with its generation ``method``.
+
+    One list per file, i.e. per trajectory.
+    """
+    return [
+        [_candidate(frame, method) for frame in read(path, index=":")] for path in paths
+    ]
+
+
+def _candidate(frame: Atoms, method: str) -> Structure:
+    """
+    Return the geometry of ``frame``, tagged with its generation ``method``.
 
     The MLIP energy and the applied pressure (0 for MD) are kept for a Boltzmann
     selection, which weights the candidates by their enthalpy.
     """
-    structures = []
-    for path in paths:
-        for frame in read(path, index=":"):
-            properties = {
-                _ORIGIN: method,
-                "RSS_applied_pressure": frame.info.get("RSS_applied_pressure", 0.0),
-            }
-            energy = frame.info.get("energy")
-            if energy is None and frame.calc is not None:
-                energy = frame.get_potential_energy()
-            if energy is not None:  # unrelaxed buildcell cells have none
-                properties["energy"] = energy
-            structures.append(_geometry(frame, properties))
-    return structures
+    properties = {
+        _ORIGIN: method,
+        "RSS_applied_pressure": frame.info.get("RSS_applied_pressure", 0.0),
+    }
+    energy = frame.info.get("energy")
+    if energy is None and frame.calc is not None:
+        energy = frame.get_potential_energy()
+    if energy is not None:  # unrelaxed buildcell cells have none
+        properties["energy"] = energy
+    return _geometry(frame, properties)
