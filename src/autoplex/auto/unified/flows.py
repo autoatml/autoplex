@@ -243,6 +243,9 @@ class IterativeMaker(Maker):
         generation = StructureGenerationMaker(
             generation_config=generation_config, jobprefix=config.jobprefix
         )
+        # the structures MDs started from so far; kept through rounds without MD, as
+        # labelled_files only grows at its end and the indices stay valid
+        used_md_starts = None if first else previous.get("md_start_indices")
         md_starts = None
         if md is not None:
             md_starts = md_starting_structures(
@@ -250,7 +253,7 @@ class IterativeMaker(Maker):
                 structure=structure,
                 energy_label=fitting.ref_energy_name,
                 scheme=dataset.scheme,
-                used_indices=None if first else previous.get("md_start_indices"),
+                used_indices=used_md_starts,
                 num_structures=md.num_starting_structures,
             )
             md_starts.name = f"{config.jobprefix}{md_starts.name}"
@@ -363,7 +366,9 @@ class IterativeMaker(Maker):
             # an MD starts from each at most once
             "labelled_files": [*labelled, collect.output["dft_ref_dir"]],
             "md_start_indices": (
-                None if md_starts is None else md_starts.output["used_indices"]
+                used_md_starts
+                if md_starts is None
+                else md_starts.output["used_indices"]
             ),
         }
         jobs = [

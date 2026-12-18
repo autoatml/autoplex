@@ -9,9 +9,6 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial import ConvexHull
 
-# config_type of MD frames (the name of the generation method); fitted loosely
-MD_CONFIG_TYPE = "md"
-
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
@@ -163,7 +160,7 @@ def set_custom_sigma(
                 continue
             if val.info["config_type"] not in config_type_override:
                 # loose, whatever the energy: RssMaker's group initial and MD frames
-                if group == "initial" or val.info["config_type"] == MD_CONFIG_TYPE:
+                if group == "initial" or val.info["config_type"] == "md":
                     sigs[0].append(reg_minmax[1][1])
                     sigs[1].append(reg_minmax[2][1])
                     sigs[2].append(reg_minmax[3][1])

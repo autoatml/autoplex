@@ -367,13 +367,21 @@ class DFTStaticLabelling(Maker):
             List of structures for which to run the VASP static calculations. If None,
             no bulk calculations will be performed. Default is None.
         config_type : str | list[str] | None
-            Configuration type of the structures, or one per structure. If None,
-            defaults to 'bulk'. Default is None.
+            Configuration type of the structures, or one per structure (after
+            flattening nested lists). If None, defaults to 'bulk'. Default is None.
         """
         job_list = []
 
         if isinstance(structures[0], list):
             structures = flatten(structures, recursive=False)
+
+        # one config type per structure: a shorter list would fail mid-loop, a longer
+        # one would silently mislabel
+        if isinstance(config_type, list) and len(config_type) != len(structures):
+            raise ValueError(
+                f"Got {len(config_type)} config types for {len(structures)} structures; "
+                "give one per structure, or a single string."
+            )
 
         dirs: dict[str, list[str]] = {"dirs_of_dft": [], "config_type": []}
 

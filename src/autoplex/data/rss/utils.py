@@ -772,17 +772,3 @@ def split_structure_into_groups(structures: list, num_groups: int) -> list[list]
         start_index += group_size
 
     return structure_groups
-
-
-def process_hookean_paras(paras: dict | None) -> dict | None:
-    """Convert '(14, 14)'-style config keys into (14, 14) int tuples."""
-    if paras is None:
-        return None
-    return {
-        (
-            k
-            if isinstance(k, tuple)
-            else tuple(int(i) for i in k.strip("()").split(","))
-        ): tuple(v)
-        for k, v in paras.items()
-    }

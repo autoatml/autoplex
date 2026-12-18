@@ -15,7 +15,6 @@ from scipy.spatial import QhullError
 from autoplex.data.common.jobs import sample_data
 from autoplex.data.md.flows import IS_MD_CELL
 from autoplex.fitting.common.regularization import (
-    MD_CONFIG_TYPE,
     calculate_hull_nd,
     get_convex_hull,
     get_e_distance_to_hull,
@@ -91,6 +90,14 @@ def sample_candidates(
         for trajectory in _read_candidates(paths, method)
         if trajectory  # an empty file has no last frame
     ]
+    if not trajectories:  # e.g. every RSS relaxation or MD run failed
+        counts = ", ".join(
+            f"{len(paths)} {method} file(s)" for method, paths in files.items()
+        )
+        raise ValueError(
+            f"No candidate structures to select from ({counts or 'no files'}, all "
+            "missing or empty): did every RSS relaxation or MD run of this round fail?"
+        )
     for index, trajectory in enumerate(trajectories):
         for structure in trajectory:
             structure.properties[_TRAJECTORY] = index
@@ -121,7 +128,7 @@ def assign_config_types(structures: list[Structure], config_type: str) -> list[s
     Return the config type of every structure.
 
     RSS structures get ``config_type``, the type of the round; the structures of every
-    other method get the name of the method (MD frames: ``MD_CONFIG_TYPE``, which the
+    other method get the name of the method (MD frames: "md", which the
     GAP regularization fits loosely).
     """
     origins = [structure.properties[_ORIGIN] for structure in structures]
@@ -210,7 +217,7 @@ def md_starting_structures(
                 dataset[i],
                 (
                     {IS_MD_CELL: True}
-                    if dataset[i].info.get("config_type") == MD_CONFIG_TYPE
+                    if dataset[i].info.get("config_type") == "md"
                     else None
                 ),
             )
@@ -348,10 +355,17 @@ def _read_candidates(paths: list[str], method: str) -> list[list[Structure]]:
     """
     Read every frame of ``paths`` as a structure tagged with its generation ``method``.
 
-    One list per file, i.e. per trajectory.
+    One list per file, i.e. per trajectory. Missing or empty files (e.g. of a failed
+    run) are skipped: ASE cannot read an empty file.
     """
+    readable = [p for p in paths if Path(p).is_file() and Path(p).stat().st_size > 0]
+    if len(readable) < len(paths):
+        logging.warning(
+            f"Skipped {len(paths) - len(readable)} missing or empty {method} file(s)."
+        )
     return [
-        [_candidate(frame, method) for frame in read(path, index=":")] for path in paths
+        [_candidate(frame, method) for frame in read(path, index=":")]
+        for path in readable
     ]
 
 

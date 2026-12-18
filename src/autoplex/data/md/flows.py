@@ -237,8 +237,11 @@ def md_with_fitted_mlip(
             "isolated_atom_energies": isolated_atom_energies,
         },
         # drop the name of the old force field, which atomate2 stored here
+        # (atomate2 < 0.0.22, used on Python 3.10, defaults the field to None)
         task_document_kwargs={
-            k: v for k, v in md.task_document_kwargs.items() if k != "force_field_name"
+            k: v
+            for k, v in (md.task_document_kwargs or {}).items()
+            if k != "force_field_name"
         },
     )
     return replace(maker, md_maker=md)
