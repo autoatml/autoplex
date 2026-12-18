@@ -16,10 +16,15 @@ from jobflow import Flow, job, run_locally
 from pymatgen.io.ase import AseAtomsAdaptor
 
 from autoplex.auto.unified.flows import IterativeMaker
+from autoplex.data.md.flows import fitted_mlip_md_supported
 from autoplex.settings import IterativeFitConfig, RssConfig
 
 has_mace = find_spec("mace") is not None
 has_pace = find_spec("pyace") is not None
+# MD on a fitted MLIP: atomate2 >= 0.1, i.e. not on Python 3.10
+needs_fitted_mlip_md = pytest.mark.skipif(
+    not fitted_mlip_md_supported(), reason="MD on a fitted MLIP needs atomate2 >= 0.1"
+)
 
 os.environ["OMP_NUM_THREADS"] = "1"
 
@@ -577,6 +582,7 @@ def test_md_workflow_on_a_foundation_model(mock_vasp, memory_jobstore, clean_dir
 
 
 @pytest.mark.skipif(not has_mace, reason="MACE is not installed")
+@needs_fitted_mlip_md
 def test_mock_md_workflow_for_mace(test_dir, mock_vasp, memory_jobstore, clean_dir):
     mock_vasp(MOCK_REF_PATHS, MOCK_VASP_KWARGS)
 
@@ -593,6 +599,7 @@ def test_mock_md_workflow_for_mace(test_dir, mock_vasp, memory_jobstore, clean_d
 
 # ---- RSS and MD together ---------------------------------------------------------------
 
+@needs_fitted_mlip_md
 def test_mixed_rss_md_workflow(test_dir, mock_vasp, fake_buildcell, memory_jobstore, clean_dir):
     mock_vasp(MOCK_REF_PATHS, MOCK_VASP_KWARGS)
 
@@ -619,6 +626,7 @@ def test_mixed_rss_md_workflow(test_dir, mock_vasp, fake_buildcell, memory_jobst
     assert max(output["md_start_indices"]) < 6 + 6 + 1
 
 
+@needs_fitted_mlip_md
 def test_mixed_rss_md_workflow_md_without_force_field(mock_vasp, fake_buildcell, memory_jobstore, clean_dir):
     mock_vasp(MOCK_REF_PATHS, MOCK_VASP_KWARGS)
 

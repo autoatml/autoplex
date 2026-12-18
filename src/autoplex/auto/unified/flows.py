@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,7 @@ from jobflow import Flow, Maker, Response, job
 from autoplex.auto.rss.jobs import _DEFAULT_STATIC_ENERGY_MAKER
 from autoplex.data.common.flows import DFTStaticLabelling
 from autoplex.data.common.jobs import collect_dft_data, preprocess_data
+from autoplex.data.md.flows import fitted_mlip_md_supported
 from autoplex.data.unified.flows import StructureGenerationMaker
 from autoplex.data.unified.jobs import (
     assign_config_types,
@@ -149,6 +151,14 @@ class IterativeMaker(Maker):
             ``labelled_files``, and the indices in them of the structures an MD has
             started from, ``md_start_indices``.
         """
+        # stop before any calculation if atomate2 cannot run the MD (Python 3.10)
+        if _md_needs_fitted_mlip(self.config) and not fitted_mlip_md_supported():
+            raise RuntimeError(
+                "An MD on a fitted MLIP (force_field_md without a force_field_name, "
+                "or switch_to_mlip_at) needs atomate2 >= 0.1 (Python 3.11+), not "
+                f"{version('atomate2')}. Run the MD on a force field of its own "
+                "without switch_to_mlip_at, or use Python 3.11+."
+            )
         loop = self.config.loop
         if loop.train_from_scratch:
             jobs, output = self._round(structure)  # round 0
@@ -382,6 +392,18 @@ class IterativeMaker(Maker):
             fit,
         ]
         return ([] if md_starts is None else [md_starts]) + jobs, output
+
+
+def _md_needs_fitted_mlip(config: IterativeFitConfig) -> bool:
+    """Whether a round of this run has its MD run on a fitted MLIP."""
+    md, loop = config.generation.md, config.loop
+    if md is None:
+        return False
+    if not md.has_own_force_field:  # every MD after round 0, or after resuming
+        return loop.max_iteration_number >= 1 or not loop.train_from_scratch
+    # the rounds after round 0 are 1 .. max_iteration_number
+    switch_at = md.switch_to_mlip_at
+    return switch_at is not None and switch_at <= loop.max_iteration_number
 
 
 def _dataset_files(database_dir: str | None) -> list[str]:

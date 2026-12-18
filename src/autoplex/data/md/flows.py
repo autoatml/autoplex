@@ -3,6 +3,7 @@
 import copy
 import logging
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 
 import torch
@@ -40,6 +41,22 @@ _FITTED_MLIP_LOADER = {
     "@module": "autoplex.data.rss.utils",
     "@callable": "load_mlip_calculator",
 }
+
+
+@cache
+def fitted_mlip_md_supported() -> bool:
+    """
+    Whether the installed atomate2 can run an MD on a fitted autoplex MLIP.
+
+    The MD gets the MLIP as a force field given by module and callable, which atomate2
+    accepts from 0.1 on (Python 3.11+); older versions only know their built-in force
+    fields (MLFF) and reject it on creating the MD maker.
+    """
+    try:
+        ForceFieldMDMaker(force_field_name=dict(_FITTED_MLIP_LOADER))
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass
