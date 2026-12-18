@@ -8,9 +8,9 @@ Guidance for Claude Code when contributing to **autoplex**.
 
 autoplex is an atomate2-based package for automating:
 
-- DFT training-data generation.
-- Machine-learned interatomic potential (MLIP) fitting.
-- MLIP benchmarking, including phonons and random structure search (RSS).
+- DFT training-data generation, using strategies such as random structure search (RSS), molecular dynamics (MD), phonon displacements, and randomly distorted structures.
+- Machine-learned interatomic potential (MLIP) fitting across several backends.
+- Benchmarking of MLIPs against DFT, currently for phonon band structures.
 
 The project follows atomate2's architecture and coding conventions.
 
@@ -51,12 +51,12 @@ Before introducing new jobs, Makers, or utilities, inspect analogous implementat
 Supported MLIP types include:
 
 - GAP
-- J-ACE
-- P-ACE
-- NEP
+- MACE
 - NEQUIP
 - M3GNET
-- MACE
+- P-ACE
+- NEP
+- J-ACE
 
 `machine_learning_fit` in `fitting/common/jobs.py` selects the fitting backend.
 
@@ -71,7 +71,13 @@ When introducing a new MLIP backend, inspect existing integrations and update th
 5. CI matrix configuration.
 6. Documentation and examples, where applicable.
 
-Existing conventions include `strict-<name>` extras and `tests/test_data/test-<name>.txt` test lists. Verify the exact naming conventions for the backend being added.
+Backends do not share a single CI convention. Check the workflows in `.github/workflows/` before adding files:
+
+- **matgl (M3GNET), MACE, NEP, NEQUIP:** `strict-<name>` extra and `tests/test_data/test-<name>.txt` test list, run by the `dep-group` matrix in `python-package.yml`.
+- **P-ACE:** no extra or list file; `pacemaker-test.yml` selects tests with `-k 'PACE'`.
+- **GAP, J-ACE:** no extra or list file; covered by the full-suite `strict-base` run in `python-base.yml`.
+
+Do not create `test-<name>.txt` files or `strict-<name>` extras for backends that do not use them unless CI is updated accordingly.
 
 ## 3. Before Modifying Code
 
@@ -365,11 +371,7 @@ Do not require expensive end-to-end calculations when a focused test can validat
 
 Guard tests requiring optional dependencies with appropriate `@pytest.mark.skipif` conditions.
 
-Add relevant test node IDs to:
-
-`tests/test_data/test-<mlip>.txt`
-
-Otherwise, MLIP-specific CI jobs may not execute them.
+For matgl, MACE, NEP, and NEQUIP tests, add the test node IDs to `tests/test_data/test-<mlip>.txt`. Otherwise, the MLIP-specific CI jobs will not run them. GAP and J-ACE tests run in the base suite and need no list entry (see §2).
 
 P-ACE tests are selected using `-k PACE`; preserve the corresponding naming convention unless CI selection is updated.
 
