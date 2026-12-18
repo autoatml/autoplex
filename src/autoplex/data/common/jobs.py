@@ -388,6 +388,9 @@ def sample_data(
         Directory containing trajectory files for MD/RSS simulations. Default is None.
     structure: list[Structure]
         List of structures for sampling. Default is None.
+        For 'bcur2i', one list of structures per trajectory, whose last structure has a
+        unique ``unique_starting_index`` property: it selects among the last structures
+        first, then among the structures of the trajectories selected.
     traj_path: list[list[str]]
         List of lists containing trajectory paths. Default is None.
     isolated_atom_energies: dict
@@ -433,6 +436,15 @@ def sample_data(
             atoms = flatten(atoms, recursive=True)
         else:
             atoms = read(dir, index=":")
+
+    elif structure is not None and selection_method == "bcur2i":
+        # the trajectories stay apart: boltzhist_cur_dual_iter needs their last frames
+        if not isinstance(structure[0], list):
+            raise ValueError(
+                "bcur2i selects from trajectories: give `structure` as one list of "
+                "structures per trajectory, or use `traj_path`."
+            )
+        atoms = [[AseAtomsAdaptor().get_atoms(at) for at in traj] for traj in structure]
 
     elif structure is not None:
         if isinstance(structure[0], list):

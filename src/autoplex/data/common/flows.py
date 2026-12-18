@@ -356,7 +356,7 @@ class DFTStaticLabelling(Maker):
     def make(
         self,
         structures: list,
-        config_type: str | None = None,
+        config_type: str | list[str] | None = None,
     ):
         """
         Maker to set up and run VASP static calculations.
@@ -366,14 +366,22 @@ class DFTStaticLabelling(Maker):
         structures : list[Structure] | list[list[Structure]]
             List of structures for which to run the VASP static calculations. If None,
             no bulk calculations will be performed. Default is None.
-        config_type : str
-            Configuration types corresponding to the structures. If None, defaults
-            to 'bulk'. Default is None.
+        config_type : str | list[str] | None
+            Configuration type of the structures, or one per structure (after
+            flattening nested lists). If None, defaults to 'bulk'. Default is None.
         """
         job_list = []
 
         if isinstance(structures[0], list):
             structures = flatten(structures, recursive=False)
+
+        # one config type per structure: a shorter list would fail mid-loop, a longer
+        # one would silently mislabel
+        if isinstance(config_type, list) and len(config_type) != len(structures):
+            raise ValueError(
+                f"Got {len(config_type)} config types for {len(structures)} structures; "
+                "give one per structure, or a single string."
+            )
 
         dirs: dict[str, list[str]] = {"dirs_of_dft": [], "config_type": []}
 
@@ -396,7 +404,9 @@ class DFTStaticLabelling(Maker):
                 static_job = st_m.make(structure=struct)
                 static_job.name = f"{self.jobprefix}static_bulk_{idx}"
                 dirs["dirs_of_dft"].append(static_job.output.dir_name)
-                if config_type:
+                if isinstance(config_type, list):  # one per structure
+                    dirs["config_type"].append(config_type[idx])
+                elif config_type:
                     dirs["config_type"].append(config_type)
                 else:
                     dirs["config_type"].append("bulk")

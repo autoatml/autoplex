@@ -689,7 +689,7 @@ def do_rss_multi_node(
     jobprefix: str = "",
 ) -> list[list | None]:
     """
-    Perform sandom structure searching (RSS) on multiple nodes using a machine learning interatomic potential (MLIP).
+    Perform random structure searching (RSS) on multiple nodes using a machine learning interatomic potential (MLIP).
 
     Parameters
     ----------
